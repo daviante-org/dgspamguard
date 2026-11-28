@@ -38,7 +38,21 @@ use tokio_postgres::config::SslMode;
 use tokio_postgres::CopyInSink;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-pub const ADVISORY_LOCK_KEY: i64 = 0x4447_5350_414d_0001; // "DGSPAMGUARD\x00\x01"
+pub const ADVISORY_LOCK_KEY: i64 = 0x4447_5350_414d_0001; // "DGSPAM\x00\x01" (slot activation transaction lock)
+pub const SYNC_LEADER_LOCK_KEY: i64 = 0x4447_5350_414d_0002; // "DGSPAM\x00\x02" (multi-replica scheduler leader lock)
+
+pub struct SyncLeaderLockGuard {
+    client: tokio_postgres::Client,
+}
+
+impl SyncLeaderLockGuard {
+    pub async fn unlock(self) {
+        let _ = self
+            .client
+            .execute("SELECT pg_advisory_unlock($1)", &[&SYNC_LEADER_LOCK_KEY])
+            .await;
+    }
+}
 
 pub const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS dgspamguard_state (
@@ -269,6 +283,8 @@ impl Default for InMemoryLookupMeta {
 #[derive(Clone)]
 pub struct Database {
     pool: Pool,
+    pg_config: tokio_postgres::Config,
+    tls_connector: Option<MakeRustlsConnect>,
     settings: Settings,
     meta: Arc<StdRwLock<InMemoryLookupMeta>>,
     sync_mutex: Arc<AsyncMutex<()>>,
@@ -294,10 +310,16 @@ impl Database {
         let mgr_cfg = ManagerConfig {
             recycling_method: RecyclingMethod::Fast,
         };
-        let mgr = if pg_cfg.get_ssl_mode() == SslMode::Disable {
-            Manager::from_config(pg_cfg, tokio_postgres::NoTls, mgr_cfg)
+        let (mgr, tls_opt) = if pg_cfg.get_ssl_mode() == SslMode::Disable {
+            (
+                Manager::from_config(pg_cfg.clone(), tokio_postgres::NoTls, mgr_cfg),
+                None,
+            )
         } else {
-            Manager::from_config(pg_cfg, tls_connector, mgr_cfg)
+            (
+                Manager::from_config(pg_cfg.clone(), tls_connector.clone(), mgr_cfg),
+                Some(tls_connector),
+            )
         };
 
         let pool = Pool::builder(mgr)
@@ -308,6 +330,8 @@ impl Database {
 
         let db = Self {
             pool,
+            pg_config: pg_cfg,
+            tls_connector: tls_opt,
             settings: settings.clone(),
             meta: Arc::new(StdRwLock::new(InMemoryLookupMeta::default())),
             sync_mutex: Arc::new(AsyncMutex::new(())),
@@ -319,6 +343,50 @@ impl Database {
 
     pub fn sync_mutex(&self) -> Arc<AsyncMutex<()>> {
         Arc::clone(&self.sync_mutex)
+    }
+
+    /// Acquire a non-blocking PostgreSQL session advisory lock on a standalone connection
+    /// so multi-replica deployments never run duplicate feed downloads or cut `.1` snapshots concurrently.
+    pub async fn try_acquire_sync_leader_lock(&self) -> DgspamguardResult<Option<SyncLeaderLockGuard>> {
+        let client = match &self.tls_connector {
+            Some(tls) => {
+                let (client, conn) = self.pg_config.connect(tls.clone()).await.map_err(|e| {
+                    DgspamguardError::Database(format!("PostgreSQL standalone connect failed: {e}"))
+                })?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                client
+            }
+            None => {
+                let (client, conn) = self
+                    .pg_config
+                    .connect(tokio_postgres::NoTls)
+                    .await
+                    .map_err(|e| {
+                        DgspamguardError::Database(format!(
+                            "PostgreSQL standalone connect failed: {e}"
+                        ))
+                    })?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                client
+            }
+        };
+
+        let row = client
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&SYNC_LEADER_LOCK_KEY])
+            .await
+            .map_err(|e| {
+                DgspamguardError::Database(format!("pg_try_advisory_lock failed: {e}"))
+            })?;
+        let locked: bool = row.get(0);
+        if locked {
+            Ok(Some(SyncLeaderLockGuard { client }))
+        } else {
+            Ok(None)
+        }
     }
 
     async fn init_schema_and_seed(&self) -> DgspamguardResult<()> {

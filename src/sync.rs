@@ -48,16 +48,17 @@ pub fn floor_snapshot_utc_boundary(ts: DateTime<Utc>, interval_seconds: u64) -> 
 /// Evaluate whether a scheduled UTC-aligned snapshot rollup is due at `now`,
 /// and return `(is_due, target_boundary_utc)`.
 ///
-/// For `14_400s` (4-hour) intervals, scheduled snapshots cut within `[B, B + 12m)` at
-/// `00:00`, `04:00`, `08:00`, `12:00`, `16:00`, and `20:00` UTC so `dgspamguard-data`
-/// (`15 */4 * * *` UTC) picks up freshly aligned `vYYYYMMDD.HH00` releases 15 minutes later.
+/// For `14_400s` (4-hour) intervals, scheduled snapshots cut within `[B, B + 30m)` at
+/// `00:00`, `04:00`, `08:00`, `12:00`, `16:00`, and `20:00` UTC so transient feed retries or
+/// pod restarts near the boundary never drop a 4-hour snapshot slot while mid-slot fast feed
+/// updates swap the live A/B slot immediately and defer tarball packaging to the next boundary.
 pub fn evaluate_snapshot_boundary(
     now: DateTime<Utc>,
     last_snap_ts: DateTime<Utc>,
     interval_seconds: u64,
 ) -> (bool, DateTime<Utc>) {
     let step = (interval_seconds as i64).max(300);
-    let grace_secs = (step / 12).clamp(60, 720);
+    let grace_secs = (step / 6).clamp(60, 1800);
     let current_slot = floor_snapshot_utc_boundary(now, interval_seconds);
     let next_slot = current_slot + ChronoDuration::seconds(step);
 
@@ -458,6 +459,80 @@ pub async fn export_packaged_snapshot_to_dir(
     Ok(())
 }
 
+async fn notify_github_repository_dispatch(repo: &str, token: &str, version: &str) {
+    let valid_repo = repo.split_once('/').is_some_and(|(owner, name)| {
+        !owner.is_empty()
+            && !name.is_empty()
+            && !name.contains('/')
+            && owner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    });
+    if !valid_repo {
+        warn!(
+            repo = %repo,
+            "Skipping GitHub repository_dispatch: invalid owner/repo format"
+        );
+        return;
+    }
+
+    let mut allowed = HashSet::new();
+    allowed.insert("api.github.com".to_string());
+    let client = match build_http_client(20.0, allowed) {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(error = %err, "Failed building GitHub dispatch HTTP client");
+            return;
+        }
+    };
+
+    let url = format!("https://api.github.com/repos/{repo}/dispatches");
+    let ua = format!("dgspamguard/{APP_VERSION} (+https://daviante.org)");
+    let body = serde_json::json!({
+        "event_type": "dgspamguard-snapshot",
+        "client_payload": { "version": version }
+    });
+
+    match client
+        .post(&url)
+        .header(USER_AGENT, ua)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            info!(
+                repo = %repo,
+                version = %version,
+                "Triggered GitHub repository_dispatch for dgspamguard-snapshot"
+            );
+        }
+        Ok(resp) => {
+            warn!(
+                repo = %repo,
+                version = %version,
+                status = %resp.status(),
+                "GitHub repository_dispatch returned non-success status"
+            );
+        }
+        Err(err) => {
+            let safe_err = redact_secret(&err.to_string(), Some(token));
+            warn!(
+                repo = %repo,
+                version = %version,
+                error = %safe_err,
+                "GitHub repository_dispatch request failed"
+            );
+        }
+    }
+}
+
 /// Execute a single serialized upstream sync + compilation + A/B slot activation cycle.
 pub async fn sync_once(
     db: &Database,
@@ -467,6 +542,37 @@ pub async fn sync_once(
 ) -> DgspamguardResult<SyncOutcome> {
     let mutex = db.sync_mutex();
     let _guard = mutex.lock().await;
+
+    let leader_guard = if !force_refresh && export_dir.is_none() {
+        match db.try_acquire_sync_leader_lock().await? {
+            Some(g) => Some(g),
+            None => {
+                let _ = db.refresh_in_memory_meta().await;
+                let st = db.get_state().await?;
+                let snap = db.get_active_snapshot_meta().await?;
+                let (td, tu, ti, dd, mh) = snap
+                    .as_ref()
+                    .map(|(_, _, td, tu, ti, dd, mh)| {
+                        (*td, *tu as usize, *ti as usize, *dd, *mh as usize)
+                    })
+                    .unwrap_or((0, 0, 0, 0, 0));
+                debug!("Another DGSPAMGUARD replica holds the sync leader advisory lock; skipping cycle");
+                return Ok(SyncOutcome {
+                    changed: false,
+                    snapshot_packaged: false,
+                    version: st.active_version.unwrap_or_else(|| "unchanged".to_string()),
+                    fingerprint: st.live_fingerprint.unwrap_or_default(),
+                    threat_domains: td,
+                    threat_urls: tu,
+                    threat_ips: ti,
+                    disposable_domains: dd,
+                    malware_hashes: mh,
+                });
+            }
+        }
+    } else {
+        None
+    };
 
     db.record_sync_attempt().await?;
 
@@ -688,6 +794,17 @@ pub async fn sync_once(
         db.activate_packaged_snapshot(&packaged, &fingerprint, catalog.retention_days)
             .await?;
 
+        if export_dir.is_none() {
+            if let Some(token) = settings.github_dispatch_token.as_deref() {
+                notify_github_repository_dispatch(
+                    &settings.github_dispatch_repo,
+                    token,
+                    &outcome.version,
+                )
+                .await;
+            }
+        }
+
         info!(
             version = %outcome.version,
             threat_domains = outcome.threat_domains,
@@ -703,10 +820,16 @@ pub async fn sync_once(
 
     if let Err(err) = &result {
         let safe = redact_secret(
-            &err.to_string(),
-            settings.abusech_auth_key_override.as_deref(),
+            &redact_secret(
+                &err.to_string(),
+                settings.abusech_auth_key_override.as_deref(),
+            ),
+            settings.github_dispatch_token.as_deref(),
         );
         let _ = db.record_sync_error(&safe).await;
+    }
+    if let Some(g) = leader_guard {
+        g.unlock().await;
     }
     result
 }

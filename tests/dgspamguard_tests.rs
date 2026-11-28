@@ -414,6 +414,15 @@ gmail.com
         );
     }
 
+    // Outer SHA256SUMS.txt must cover bundle.tar.gz + manifest.json + all 9 dataset files (11 entries)
+    let outer_sums = String::from_utf8(packaged.sha256sums_txt.clone()).unwrap();
+    assert!(
+        outer_sums.starts_with(&format!("{}  bundle.tar.gz\n", packaged.bundle_sha256)),
+        "Outer SHA256SUMS.txt must include bundle.tar.gz digest first"
+    );
+    assert!(outer_sums.contains(&format!("{}  manifest.json\n", packaged.manifest_sha256)));
+    assert_eq!(outer_sums.lines().count(), DATASET_FILENAMES.len() + 2);
+
     // Check RPZ zone syntax
     let (_, rpz_gz) = &packaged.dataset_artifacts["dgspamguard-threat-domains.rpz.gz"];
     let rpz_txt = String::from_utf8(gunzip_bounded(rpz_gz, 10 * 1024 * 1024).unwrap()).unwrap();
@@ -625,7 +634,7 @@ fn test_utc_wall_clock_snapshot_boundary_alignment() {
         Utc.with_ymd_and_hms(2026, 11, 3, 20, 0, 0).unwrap()
     );
 
-    // Waking inside [20:00, 20:12) UTC triggers the 20:00 UTC boundary cut with clean vYYYYMMDD.2000 slot timestamp
+    // Waking inside [20:00, 20:30) UTC (even after a slow 22-minute feed retry) triggers the 20:00 UTC boundary cut
     let at_boundary = Utc.with_ymd_and_hms(2026, 11, 3, 20, 0, 4).unwrap();
     let (due_2000, slot_2000) = evaluate_snapshot_boundary(at_boundary, off_grid_snap, interval);
     assert!(due_2000);
@@ -634,6 +643,12 @@ fn test_utc_wall_clock_snapshot_boundary_alignment() {
         Utc.with_ymd_and_hms(2026, 11, 3, 20, 0, 0).unwrap()
     );
     assert_eq!(utc_timestamp_base_tag("v", slot_2000), "v20261103.2000");
+
+    let delayed_boundary = Utc.with_ymd_and_hms(2026, 11, 3, 20, 22, 0).unwrap();
+    let (due_delayed, slot_delayed) =
+        evaluate_snapshot_boundary(delayed_boundary, off_grid_snap, interval);
+    assert!(due_delayed);
+    assert_eq!(slot_delayed, slot_2000);
 
     // Once packaged at 20:01:05 UTC, boundary is satisfied and next wakeup is 00:00:00 UTC next day
     let packaged_2000 = Utc.with_ymd_and_hms(2026, 11, 3, 20, 1, 5).unwrap();

@@ -1674,25 +1674,28 @@ pub fn package_snapshot(
         .map_err(|e| DgspamguardError::Compile(format!("Manifest serialize error: {e}")))?;
     let manifest_sha256 = sha256_hex(&manifest_json);
 
-    // SHA256SUMS.txt covering manifest.json + all 8 dataset files
-    let mut sums = String::with_capacity(2048);
-    sums.push_str(&format!("{manifest_sha256}  manifest.json\n"));
+    // Inner SHA256SUMS.txt covering manifest.json + all 9 dataset files (embedded inside bundle.tar.gz)
+    let mut inner_sums = String::with_capacity(2048);
+    inner_sums.push_str(&format!("{manifest_sha256}  manifest.json\n"));
     for &fname in &DATASET_FILENAMES {
         if let Some((meta, _)) = dataset_artifacts.get(fname) {
-            sums.push_str(&format!("{}  {}\n", meta.sha256, meta.filename));
+            inner_sums.push_str(&format!("{}  {}\n", meta.sha256, meta.filename));
         }
     }
-    let sha256sums_txt = sums.into_bytes();
-    let sha256sums_sha256 = sha256_hex(&sha256sums_txt);
 
-    // Build deterministic bundle.tar.gz containing manifest.json, SHA256SUMS.txt, and all 8 dataset files
+    // Build deterministic bundle.tar.gz containing manifest.json, inner SHA256SUMS.txt, and all 9 dataset files
     let mtime = generated_at.timestamp().max(0) as u64;
     let bundle_bytes = {
         let gz_enc = GzEncoder::new(Vec::new(), Compression::fast());
         let mut tar_builder = Builder::new(gz_enc);
 
         append_tar_entry(&mut tar_builder, "manifest.json", &manifest_json, mtime)?;
-        append_tar_entry(&mut tar_builder, "SHA256SUMS.txt", &sha256sums_txt, mtime)?;
+        append_tar_entry(
+            &mut tar_builder,
+            "SHA256SUMS.txt",
+            inner_sums.as_bytes(),
+            mtime,
+        )?;
         for &fname in &DATASET_FILENAMES {
             if let Some((_, bytes)) = dataset_artifacts.get(fname) {
                 append_tar_entry(&mut tar_builder, fname, bytes, mtime)?;
@@ -1707,6 +1710,10 @@ pub fn package_snapshot(
             .map_err(|e| DgspamguardError::Compile(format!("Bundle GZIP finalize error: {e}")))?
     };
     let bundle_sha256 = sha256_hex(&bundle_bytes);
+
+    // Outer release SHA256SUMS.txt covering bundle.tar.gz + manifest.json + all 9 dataset files
+    let sha256sums_txt = format!("{bundle_sha256}  bundle.tar.gz\n{inner_sums}").into_bytes();
+    let sha256sums_sha256 = sha256_hex(&sha256sums_txt);
 
     let release_notes_md = render_release_notes(
         version,

@@ -22,6 +22,8 @@ pub struct Settings {
     pub rate_limit_per_minute_override: Option<u32>,
     pub trusted_proxies_override: Option<String>,
     pub abusech_auth_key_override: Option<String>,
+    pub github_dispatch_repo: String,
+    pub github_dispatch_token: Option<String>,
     pub log_level: String,
 }
 
@@ -112,6 +114,17 @@ impl Settings {
             .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
             .filter(|s| !s.is_empty());
 
+        let github_dispatch_repo = env::var("DGSPAMGUARD_GITHUB_DISPATCH_REPO")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "daviante-org/dgspamguard-data".to_string());
+
+        let github_dispatch_token = env::var("DGSPAMGUARD_GITHUB_DISPATCH_TOKEN")
+            .ok()
+            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+            .filter(|s| !s.is_empty());
+
         let log_level = env::var("DGSPAMGUARD_LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
 
         Ok(Self {
@@ -133,6 +146,8 @@ impl Settings {
             rate_limit_per_minute_override,
             trusted_proxies_override,
             abusech_auth_key_override,
+            github_dispatch_repo,
+            github_dispatch_token,
             log_level,
         })
     }
